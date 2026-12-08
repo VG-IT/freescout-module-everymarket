@@ -5,6 +5,7 @@ namespace Modules\Everymarket\Http\Controllers;
 use App\Attachment;
 use App\Conversation;
 use App\Customer;
+use App\Events\ConversationStatusChanged;
 use App\Events\UserAddedNote;
 use App\Events\UserCreatedConversation;
 use App\Events\UserReplied;
@@ -199,7 +200,8 @@ class ConversationsApiController extends Controller
      * POST /everymarket/api/conversations
      *
      * Starts a conversation from an order and emails the customer. Same write
-     * token, body, seller note and attachments as reply().
+     * token, body, seller note and attachments as reply(). The conversation
+     * starts pending: it waits on the customer.
      *
      * Body (JSON or form): email, subject, body, body_format, seller_name,
      *                      sent_by, order_number,
@@ -278,7 +280,9 @@ class ConversationsApiController extends Controller
         $conversation->source_type = Conversation::SOURCE_TYPE_WEB;
         $conversation->customer_id = $customer->id;
         $conversation->customer_email = $email;
-        $conversation->status = Conversation::STATUS_ACTIVE;
+        // Pending, like a conversation after a reply (see reply()): support
+        // wrote and the customer has not answered yet.
+        $conversation->status = Conversation::STATUS_PENDING;
         $conversation->state = Conversation::STATE_PUBLISHED;
         $conversation->last_reply_at = $now;
         $conversation->last_reply_from = Conversation::PERSON_USER;
@@ -329,7 +333,8 @@ class ConversationsApiController extends Controller
      * same path as a reply from the web UI, so the customer gets the normal email
      * (after the usual undo delay). An internal note records which seller sent it.
      * A closed conversation cannot be replied to. Re-open it first.
-     * Any other status is left as it is.
+     * An active conversation becomes pending, as a reply from the web UI does
+     * by default; a pending one stays pending.
      *
      * Auth: EM_REPLY_API_TOKEN in header X-Everymarket-Api-Token or
      *       Authorization: Bearer <token> (the query string is not accepted).
@@ -380,6 +385,18 @@ class ConversationsApiController extends Controller
             return $attachment_ids;
         }
 
+        // A reply answers the customer: an active conversation becomes
+        // pending, whatever the mailbox's status after replying is. EM Ops
+        // has no status picker, and it lists a conversation support wrote to
+        // last as waiting on the customer. Left active, FreeScout kept
+        // counting it as needing a reply (on 2026-12-07, 443 of 709 replies
+        // people sent from EM Ops in 14 days had left it active).
+        $prev_status = (int) $conversation->status;
+        $status_changed = $prev_status === (int) Conversation::STATUS_ACTIVE;
+        if ($status_changed) {
+            $conversation->setStatus(Conversation::STATUS_PENDING, $user, false);
+        }
+
         // Same conversation fields the web UI's send_reply sets for a reply.
         $now = date('Y-m-d H:i:s');
         $conversation->last_reply_at = $now;
@@ -387,6 +404,17 @@ class ConversationsApiController extends Controller
         $conversation->user_updated_at = $now;
         $conversation->updateFolder();
         $conversation->save();
+
+        // As in send_reply: the status is saved; its follow-ups (folder
+        // counters, workflows) can throw, and must not stop the reply.
+        if ($status_changed) {
+            try {
+                event(new ConversationStatusChanged($conversation));
+                \Eventy::action('conversation.status_changed', $conversation, $user, true, $prev_status);
+            } catch (\Throwable $e) {
+                \Log::error('[Everymarket] Conversation '.$conversation->id.' was set to pending for a seller reply but a follow-up failed: '.$e->getMessage());
+            }
+        }
 
         $thread = $this->createUserThread($conversation, $user, $message['html'], Thread::TYPE_MESSAGE, $attachment_ids);
         // The customer message is already stored. A failure while recording

@@ -1224,6 +1224,7 @@ class EverymarketServiceProvider extends ServiceProvider
             \Modules\Everymarket\Console\ActivateRepairedConversations::class,
             \Modules\Everymarket\Console\FetchGmailConversation::class,
             \Modules\Everymarket\Console\CleanupDuplicateThreads::class,
+            \Modules\Everymarket\Console\PendEmOpsReplies::class,
         ]);
     }
 
